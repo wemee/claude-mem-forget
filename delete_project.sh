@@ -89,6 +89,16 @@ ORPHAN_SUM_SQL="SELECT id FROM session_summaries WHERE $OBS_FILTER AND $NO_SESSI
 ORPHAN_PROMPT_SQL="SELECT id FROM user_prompts WHERE $PROMPT_FILTER AND $NO_SESSION_PROMPT"
 SES_IDS="SELECT s.id FROM sdk_sessions s WHERE $SES_WHERE"
 SES_MSIDS="SELECT s.memory_session_id FROM sdk_sessions s WHERE $SES_WHERE"
+ORPHAN_TOOL_SQL="SELECT id FROM tool_uses WHERE $OBS_FILTER AND (session_db_id IS NULL OR session_db_id NOT IN (SELECT id FROM sdk_sessions))"
+# deliverables：session 存在時由 API 連同 session 一起刪；這裡只處理找不到 session 的
+NO_SESSION_DELIV="NOT EXISTS (SELECT 1 FROM sdk_sessions s WHERE s.content_session_id = d.content_session_id AND s.platform_source = COALESCE(d.platform_source, 'claude'))"
+ORPHAN_DELIV_SQL="SELECT d.id FROM deliverables d WHERE $OBS_FILTER AND $NO_SESSION_DELIV"
+# work_state 是「最新值為準」的累加紀錄，只能整份清單一起刪：
+# 指定日期時，只刪「所有項目都在截止日前」的清單，不拆散跨過截止日的清單
+WS_WHERE="1=1"
+[ -n "$PROJ_IN" ] && WS_WHERE="project IN ($PROJ_IN)"
+WS_LISTS_SQL="SELECT project, list_name FROM work_state_entries WHERE $WS_WHERE
+  GROUP BY project, list_name ${BEFORE:+HAVING max(created_at_epoch) < $CUTOFF}"
 
 # ---- 預覽 ----
 echo "條件: ${PROJ_IN:+專案 = $PROJ_IN }${BEFORE:+日期 < ${BEFORE}（本地時間）}"
@@ -114,6 +124,10 @@ echo "另外沒有對應 session 的孤兒資料:"
 echo "  observations:      $(q "SELECT count(*) FROM ($ORPHAN_OBS_SQL)") 筆"
 echo "  session_summaries: $(q "SELECT count(*) FROM ($ORPHAN_SUM_SQL)") 筆"
 echo "  user_prompts:      $(q "SELECT count(*) FROM ($ORPHAN_PROMPT_SQL)") 筆"
+echo "  tool_uses:         $(q "SELECT count(*) FROM ($ORPHAN_TOOL_SQL)") 筆"
+echo "其他附帶資料:"
+echo "  deliverables:      $(q "SELECT count(*) FROM deliverables d WHERE d.content_session_id IN (SELECT s.content_session_id FROM sdk_sessions s WHERE $SES_WHERE) OR d.id IN ($ORPHAN_DELIV_SQL)") 筆"
+echo "  work_state 清單:   $(q "SELECT count(*) FROM ($WS_LISTS_SQL)") 份（$(q "SELECT count(*) FROM work_state_entries WHERE (project, list_name) IN ($WS_LISTS_SQL)") 筆紀錄）"
 if [ -n "$BEFORE" ]; then
   KEPT=$(q "SELECT count(*) FROM sdk_sessions s WHERE s.started_at_epoch < $CUTOFF $PROJ_COND AND s.id NOT IN ($SES_IDS)")
   [ "$KEPT" != "0" ] && echo "注意: 有 $KEPT 個 session 開始於截止日前、但持續到截止日後，會整個保留"
@@ -144,14 +158,15 @@ fi
 
 # ---- 1. 以 session 為單位刪除 ----
 FAILED=0
+RESP=$(mktemp)
+trap 'rm -f "$RESP"' EXIT
 call_delete() {
   local path="$1" code
-  code=$(curl -s -o /tmp/claude-mem-delete.$$ -w '%{http_code}' -m 30 -X DELETE "$API$path") || code="000"
+  code=$(curl -s -o "$RESP" -w '%{http_code}' -m 30 -X DELETE "$API$path") || code="000"
   if [ "$code" != "200" ]; then
-    echo "  失敗 [$code] $path: $(cat /tmp/claude-mem-delete.$$ 2>/dev/null)"
+    echo "  失敗 [$code] $path: $(cat "$RESP" 2>/dev/null)"
     FAILED=$((FAILED + 1))
   fi
-  rm -f /tmp/claude-mem-delete.$$
 }
 
 echo "刪除 sessions..."
@@ -182,13 +197,13 @@ PRAGMA foreign_keys = ON;
 BEGIN;
 DELETE FROM pending_messages WHERE session_db_id NOT IN (SELECT id FROM sdk_sessions);
 DELETE FROM advisor_calls    WHERE session_db_id NOT IN (SELECT id FROM sdk_sessions);
-DELETE FROM tool_uses        WHERE session_db_id NOT IN (SELECT id FROM sdk_sessions) AND $OBS_FILTER;
+DELETE FROM tool_uses        WHERE id IN ($ORPHAN_TOOL_SQL);
 DELETE FROM observation_files WHERE observation_id NOT IN (SELECT id FROM observations);
 DELETE FROM observation_dedup_candidates
   WHERE observation_id NOT IN (SELECT id FROM observations)
      OR duplicate_of_id NOT IN (SELECT id FROM observations);
-DELETE FROM work_state_entries WHERE $OBS_FILTER;
-DELETE FROM deliverables       WHERE $OBS_FILTER;
+DELETE FROM work_state_entries WHERE (project, list_name) IN ($WS_LISTS_SQL);
+DELETE FROM deliverables       WHERE id IN ($ORPHAN_DELIV_SQL);
 $EXTRA_PROJECT_SQL
 COMMIT;"
 
