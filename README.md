@@ -1,4 +1,4 @@
-# claude-mem-cleanup
+# claude-mem-forget
 
 [English](#english) | [繁體中文](#繁體中文)
 
