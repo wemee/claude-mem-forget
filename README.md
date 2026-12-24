@@ -22,12 +22,16 @@ claude-mem has no built-in command for removing a whole project's memories. Dele
 ./delete_project.sh <project> [<project> ...]          # delete whole project(s)
 ./delete_project.sh --before 2026-10-01                # delete everything before this date (local time 00:00)
 ./delete_project.sh --before 2026-10-01 --project X    # only project X before this date (--project can repeat)
+./delete_project.sh --subagents-only <project>         # only memories created by subagents; keep the main agent's
+./delete_project.sh --subagents-only --session <ID>    # same, limited to one Claude Code session
 ```
 
 Options:
 
 | Option | Meaning |
 |---|---|
+| `--subagents-only` | Delete only subagents' observations and tool uses. Sessions, summaries and prompts are kept. Combines with projects and `--before` |
+| `--session <ID>` | Limit `--subagents-only` to one session (the Claude Code session ID) |
 | `--dry-run` | Show what would be deleted, delete nothing |
 | `--backup` | Back up the whole DB to `~/.claude-mem/backups/` first (off by default) |
 
@@ -54,6 +58,8 @@ while IFS=$'\t' read -r p d; do [ -d "$d" ] || echo "$p  ($d)"; done
 3. Cleans tables the API doesn't handle with SQL: orphan `tool_uses`, `pending_messages`, `advisor_calls`, dedup tables, `work_state_entries`, orphan `deliverables`.
 
 With `--before`, a session that crosses the cutoff is kept **whole**, and a work-state list is deleted only if **all** its entries are before the cutoff.
+
+With `--subagents-only`, observations are deleted one by one through the API and `tool_uses` with SQL (there is no API for them). It also works while the session is still active. Screenshots (`~/.claude-mem/media-v1`) can't be traced back to a subagent, so they stay until the whole session is deleted.
 
 ### Notes
 
@@ -86,12 +92,16 @@ claude-mem 沒有內建「刪除整個專案記憶」的指令。直接用 SQL �
 ./delete_project.sh <專案> [<專案> ...]                  # 刪除整個專案（可一次多個）
 ./delete_project.sh --before 2026-10-01                # 刪除此日期（本地時間 00:00）之前的所有資料
 ./delete_project.sh --before 2026-10-01 --project X    # 只刪專案 X 在此日期前的資料（--project 可重複）
+./delete_project.sh --subagents-only <專案>             # 只刪 subagent 產生的記憶，保留主 agent 的
+./delete_project.sh --subagents-only --session <ID>    # 同上，只限一個 Claude Code session
 ```
 
 選項：
 
 | 選項 | 說明 |
 |---|---|
+| `--subagents-only` | 只刪 subagent 的 observations 與 tool uses，session、摘要、prompts 都保留。可搭配專案與 `--before` |
+| `--session <ID>` | 讓 `--subagents-only` 只作用在一個 session（Claude Code 的 session ID） |
 | `--dry-run` | 只顯示會刪多少，不實際刪除 |
 | `--backup` | 刪除前先備份整份 DB 到 `~/.claude-mem/backups/`（預設不備份） |
 
@@ -118,6 +128,8 @@ while IFS=$'\t' read -r p d; do [ -d "$d" ] || echo "$p  ($d)"; done
 3. API 不處理的表用 SQL 清理：孤兒 `tool_uses`、`pending_messages`、`advisor_calls`、去重表、`work_state_entries`、孤兒 `deliverables`。
 
 使用 `--before` 時，跨過截止日的 session 會**整個保留**；work state 清單只有在**所有項目**都早於截止日時才會刪除。
+
+使用 `--subagents-only` 時，observations 逐筆透過 API 刪除，`tool_uses` 沒有對應的 API，用 SQL 刪除；session 還在 `active` 也能刪。截圖（`~/.claude-mem/media-v1`）無法對應回是哪個 subagent 產生的，要等整個 session 刪除時才會清掉。
 
 ### 注意事項
 

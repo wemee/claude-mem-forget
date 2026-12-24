@@ -5,6 +5,8 @@
 #   ./delete_project.sh <project> [<project> ...]          刪除整個專案（可一次指定多個）
 #   ./delete_project.sh --before 2026-10-01                刪除所有專案在此日期（本地時間 00:00）之前的資料
 #   ./delete_project.sh --before 2026-10-01 --project X    只刪專案 X 在此日期之前的資料（--project 可重複）
+#   ./delete_project.sh --subagents-only <project>         只刪 subagent 產生的 observations 與 tool_uses，保留主 agent 的
+#   ./delete_project.sh --subagents-only --session <ID>    同上，只限一個 session（ID 是 Claude Code 的 session ID；可再搭配專案、--before）
 #   加上 --dry-run 只顯示會刪幾筆，不實際刪除
 #   加上 --backup  刪除前先備份 DB 到 ~/.claude-mem/backups/（預設不備份）
 #
@@ -13,6 +15,8 @@
 #      observations / summaries / prompts / tool_uses，並清掉 Chroma 向量
 #   2. 沒有對應 session 的孤兒 observation / summary / prompt，逐筆呼叫 DELETE API
 #   3. 用 SQL 清掉 API 不會處理的附屬表（pending_messages、advisor_calls、去重表…）
+#   --subagents-only 不刪 session：observations 逐筆呼叫 DELETE API，tool_uses 沒有 API，用 SQL 刪。
+#   摘要、prompts 沒有記錄來自哪個 agent，一律保留；截圖（media）也對不回 subagent，不會處理。
 # 預設不備份（要備份加 --backup）。需要 worker 正在執行。
 #
 # 給日後修改這支腳本的人／agent：「預設不備份」是刻意的設計——
@@ -34,11 +38,15 @@ usage() {
 PROJECTS=()
 BEFORE=""
 DRY_RUN=0
+SUBAGENTS_ONLY=0
+SESSION=""  # 只搭配 --subagents-only
 BACKUP=""   # 有加 --backup 才會設定路徑
 while [ $# -gt 0 ]; do
   case "$1" in
     --before)  BEFORE="${2:-}"; shift 2 ;;
     --project) [ -n "${2:-}" ] || usage; PROJECTS+=("$2"); shift 2 ;;
+    --subagents-only) SUBAGENTS_ONLY=1; shift ;;
+    --session) [ -n "${2:-}" ] || usage; SESSION="$2"; shift 2 ;;
     --dry-run) DRY_RUN=1; shift ;;
     --backup)  BACKUP="$BACKUP_DIR/claude-mem-before-delete-$(date +%Y%m%d-%H%M%S).db"; shift ;;
     -h|--help) usage ;;
@@ -46,7 +54,10 @@ while [ $# -gt 0 ]; do
     *)         PROJECTS+=("$1"); shift ;;
   esac
 done
-[ ${#PROJECTS[@]} -eq 0 ] && [ -z "$BEFORE" ] && usage
+[ ${#PROJECTS[@]} -eq 0 ] && [ -z "$BEFORE" ] && [ -z "$SESSION" ] && usage
+if [ -n "$SESSION" ] && [ "$SUBAGENTS_ONLY" = 0 ]; then
+  echo "--session 只能搭配 --subagents-only 使用"; exit 1
+fi
 
 q() { sqlite3 -cmd ".timeout 10000" "$DB" "$@"; }
 # 轉成 SQL 字串常值（單引號加倍）；跳脫要在雙引號外做，否則反斜線會留下來
@@ -79,6 +90,91 @@ if [ -n "$PROJ_IN" ]; then
   OBS_FILTER="$OBS_FILTER AND project IN ($PROJ_IN)"
   # user_prompts 沒有 project 欄位，孤兒 prompt 無法判斷專案，只在「不指定專案」時處理
   PROMPT_FILTER="0"
+fi
+
+# ---- 兩種模式共用的步驟 ----
+# dry-run 到此為止；否則檢查 worker、要求確認、視需要備份
+confirm_or_exit() {
+  if [ "$DRY_RUN" = 1 ]; then
+    echo "(dry-run，未刪除任何資料)"
+    exit 0
+  fi
+
+  if ! curl -sf -m 5 "$API/api/health" >/dev/null; then
+    echo "連不到 claude-mem worker ($API)，請先確認 worker 正在執行"; exit 1
+  fi
+
+  read -r -p "確認刪除？ (y/N) " CONFIRM
+  if [ "$CONFIRM" != "y" ] && [ "$CONFIRM" != "Y" ]; then
+    echo "已取消"
+    exit 0
+  fi
+
+  # ---- 備份（只有加 --backup 才做）----
+  if [ -n "$BACKUP" ]; then
+    mkdir -p "$BACKUP_DIR"
+    q ".backup '$BACKUP'"
+    echo "已備份到 $BACKUP"
+  fi
+}
+
+FAILED=0
+RESP=$(mktemp)
+trap 'rm -f "$RESP"' EXIT
+call_delete() {
+  local path="$1" code
+  code=$(curl -s -o "$RESP" -w '%{http_code}' -m 30 -X DELETE "$API$path") || code="000"
+  if [ "$code" != "200" ]; then
+    echo "  失敗 [$code] $path: $(cat "$RESP" 2>/dev/null)"
+    FAILED=$((FAILED + 1))
+  fi
+}
+
+finish() {
+  echo
+  [ -n "$BACKUP" ] && echo "備份: $BACKUP"
+  if [ "$FAILED" -gt 0 ]; then
+    echo "完成，但有 $FAILED 筆 API 刪除失敗（見上方訊息）"
+    exit 1
+  fi
+  echo "完成！剩餘: observations $(q "SELECT count(*) FROM observations") 筆、sessions $(q "SELECT count(*) FROM sdk_sessions") 個"
+}
+
+# ---- 只刪 subagent 的模式 ----
+if [ "$SUBAGENTS_ONLY" = 1 ]; then
+  SUB_OBS="$OBS_FILTER AND agent_id IS NOT NULL"
+  SUB_TOOL="$SUB_OBS"
+  MAIN_OBS="$OBS_FILTER AND agent_id IS NULL"
+  if [ -n "$SESSION" ]; then
+    SES_SQL="content_session_id = $(sqlstr "$SESSION")"
+    if [ "$(q "SELECT count(*) FROM sdk_sessions WHERE $SES_SQL")" = 0 ]; then
+      echo "找不到 session: $SESSION"; exit 1
+    fi
+    IN_SESSION="memory_session_id IN (SELECT memory_session_id FROM sdk_sessions WHERE $SES_SQL)"
+    SUB_OBS="$SUB_OBS AND $IN_SESSION"
+    MAIN_OBS="$MAIN_OBS AND $IN_SESSION"
+    SUB_TOOL="$SUB_TOOL AND $SES_SQL"
+  fi
+  echo "條件: 只刪 subagent ${PROJ_IN:+專案 = $PROJ_IN }${SESSION:+session = $SESSION }${BEFORE:+日期 < ${BEFORE}（本地時間）}"
+  echo "將刪除 subagent 的"
+  echo "  observations:      $(q "SELECT count(*) FROM observations WHERE $SUB_OBS") 筆"
+  q -separator ' ' "SELECT '    - ' || project || ' / ' || COALESCE(agent_type, '?') || ':', count(*) FROM observations WHERE $SUB_OBS GROUP BY project, agent_type ORDER BY count(*) DESC"
+  echo "  tool_uses:         $(q "SELECT count(*) FROM tool_uses WHERE $SUB_TOOL") 筆"
+  echo "保留同範圍內主 agent 的 observations: $(q "SELECT count(*) FROM observations WHERE $MAIN_OBS") 筆（session、摘要、prompts 也都保留）"
+  echo
+  confirm_or_exit
+
+  echo "刪除 subagent 的 observations..."
+  N=0
+  while read -r id; do
+    call_delete "/api/observation/$id"
+    N=$((N + 1))
+    if [ $((N % 500)) -eq 0 ]; then echo "  已處理 $N 筆"; fi
+  done < <(q "SELECT id FROM observations WHERE $SUB_OBS")
+  echo "刪除 subagent 的 tool_uses..."
+  q "DELETE FROM tool_uses WHERE $SUB_TOOL;"
+  finish
+  exit 0
 fi
 
 # 注意 NULL：`NULL NOT IN (...)` 永遠不成立，要另外判斷
@@ -134,41 +230,9 @@ if [ -n "$BEFORE" ]; then
 fi
 echo
 
-if [ "$DRY_RUN" = 1 ]; then
-  echo "(dry-run，未刪除任何資料)"
-  exit 0
-fi
-
-if ! curl -sf -m 5 "$API/api/health" >/dev/null; then
-  echo "連不到 claude-mem worker ($API)，請先確認 worker 正在執行"; exit 1
-fi
-
-read -r -p "確認刪除？ (y/N) " CONFIRM
-if [ "$CONFIRM" != "y" ] && [ "$CONFIRM" != "Y" ]; then
-  echo "已取消"
-  exit 0
-fi
-
-# ---- 備份（只有加 --backup 才做）----
-if [ -n "$BACKUP" ]; then
-  mkdir -p "$BACKUP_DIR"
-  q ".backup '$BACKUP'"
-  echo "已備份到 $BACKUP"
-fi
+confirm_or_exit
 
 # ---- 1. 以 session 為單位刪除 ----
-FAILED=0
-RESP=$(mktemp)
-trap 'rm -f "$RESP"' EXIT
-call_delete() {
-  local path="$1" code
-  code=$(curl -s -o "$RESP" -w '%{http_code}' -m 30 -X DELETE "$API$path") || code="000"
-  if [ "$code" != "200" ]; then
-    echo "  失敗 [$code] $path: $(cat "$RESP" 2>/dev/null)"
-    FAILED=$((FAILED + 1))
-  fi
-}
-
 echo "刪除 sessions..."
 while IFS=$'\t' read -r platform csid; do
   call_delete "/api/sessions/$platform/$csid"
@@ -207,10 +271,4 @@ DELETE FROM deliverables       WHERE id IN ($ORPHAN_DELIV_SQL);
 $EXTRA_PROJECT_SQL
 COMMIT;"
 
-echo
-[ -n "$BACKUP" ] && echo "備份: $BACKUP"
-if [ "$FAILED" -gt 0 ]; then
-  echo "完成，但有 $FAILED 筆 API 刪除失敗（見上方訊息）"
-  exit 1
-fi
-echo "完成！剩餘: observations $(q "SELECT count(*) FROM observations") 筆、sessions $(q "SELECT count(*) FROM sdk_sessions") 個"
+finish
